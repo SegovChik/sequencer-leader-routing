@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Raft Leader Routing — DEX Sequencer</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #131a26;
+    --panel-2: #1a2334;
+    --line: #243049;
+    --text: #e6edf6;
+    --muted: #93a4bd;
+    --accent: #4da3ff;
+    --leader: #ffb347;
+    --follower: #5fd0a0;
+    --bad: #ff6b6b;
+    --good: #5fd0a0;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.6; }
+  a { color: var(--accent); }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 0 22px 96px; }
+
+  header.hero {
+    padding: 72px 22px 40px;
+    background: radial-gradient(1200px 400px at 50% -120px, rgba(77,163,255,.18), transparent 60%);
+    border-bottom: 1px solid var(--line);
+    text-align: center;
+  }
+  .hero h1 { font-size: clamp(28px, 5vw, 44px); margin: 0 0 10px; letter-spacing: -.5px; }
+  .hero .tagline { color: var(--muted); font-size: 18px; max-width: 680px; margin: 0 auto; }
+  .pill { display:inline-block; margin-top:18px; font-family: var(--mono); font-size: 12px; color: var(--muted); border:1px solid var(--line); border-radius:999px; padding:6px 14px; }
+
+  h2 { font-size: 26px; margin: 56px 0 14px; letter-spacing:-.3px; }
+  h3 { font-size: 18px; margin: 28px 0 8px; color: var(--text); }
+  p { color: #cdd8e8; }
+  .muted { color: var(--muted); }
+
+  .card { background: var(--panel); border:1px solid var(--line); border-radius:14px; padding: 22px 24px; margin: 18px 0; }
+  .grid2 { display:grid; grid-template-columns: 1fr 1fr; gap:18px; }
+  @media (max-width: 720px){ .grid2 { grid-template-columns: 1fr; } }
+
+  code, .mono { font-family: var(--mono); }
+  pre { background:#0d121c; border:1px solid var(--line); border-radius:10px; padding:14px 16px; overflow:auto; font-family:var(--mono); font-size:13px; color:#cfe1ff; }
+  .inline { background:#0d121c; border:1px solid var(--line); border-radius:6px; padding:1px 6px; font-family:var(--mono); font-size:.9em; }
+
+  table { width:100%; border-collapse: collapse; margin: 10px 0; font-size: 14px; }
+  th, td { text-align:left; padding:10px 12px; border-bottom:1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight:600; }
+  .tag { font-family:var(--mono); font-size:11px; padding:2px 8px; border-radius:999px; border:1px solid var(--line); }
+  .tag.bad { color: var(--bad); border-color: rgba(255,107,107,.4); }
+  .tag.good { color: var(--good); border-color: rgba(95,208,160,.4); }
+
+  /* Diagram */
+  .stage { background: var(--panel-2); border:1px solid var(--line); border-radius:16px; padding: 26px; }
+  .controls { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:16px; }
+  button.btn {
+    background: var(--accent); color:#04111f; border:none; border-radius:10px; padding:10px 16px;
+    font-weight:700; cursor:pointer; font-size:14px;
+  }
+  button.btn.secondary { background: var(--panel); color: var(--text); border:1px solid var(--line); }
+  button.btn:active { transform: translateY(1px); }
+  .legend { display:flex; gap:18px; flex-wrap:wrap; margin-top:14px; font-size:13px; color:var(--muted); }
+  .legend .dot { display:inline-block; width:11px; height:11px; border-radius:50%; margin-right:6px; vertical-align:middle; }
+  .narrator {
+    margin-top:14px; min-height:44px; font-family:var(--mono); font-size:13px; color:#dfe9fb;
+    background:#0d121c; border:1px solid var(--line); border-radius:10px; padding:12px 14px;
+  }
+  .step-num { color: var(--accent); font-weight:700; }
+
+  .note { border-left:3px solid var(--accent); padding:8px 0 8px 16px; margin:16px 0; color:#cdd8e8; }
+  footer { color: var(--muted); font-size:13px; text-align:center; padding-top:40px; border-top:1px solid var(--line); margin-top:64px; }
+  .kbd { font-family:var(--mono); font-size:12px; background:#0d121c; border:1px solid var(--line); border-bottom-width:2px; border-radius:6px; padding:1px 7px; }
+</style>
+</head>
+<body>
+<header class="hero">
+  <h1>Routing Writes to the Raft Leader</h1>
+  <div class="tagline">How the DEX sequencer accepts client traffic on any pod and still guarantees every write lands on the current Raft leader — with no service-unavailability window during elections.</div>
+  <div class="pill">inc4 / true-trading-sequencer &nbsp;·&nbsp; openraft + axum + RocksDB</div>
+</header>
+
+<div class="wrap">
+
+  <h2>The problem in one paragraph</h2>
+  <p>
+    The sequencer runs as a <strong>3-replica Raft cluster</strong>. Raft has exactly one
+    <span style="color:var(--leader)">leader</span> at a time; only the leader may accept writes.
+    Elections can change the leader within seconds. So when a client (or our ingress) sends a write,
+    how does it reach whoever is leader <em>right now</em> — without the client needing to know the
+    cluster topology, and without dropping requests during the brief windows when the leadership is
+    changing hands?
+  </p>
+
+  <div class="note">
+    This is the same problem <span class="inline">etcd</span>, <span class="inline">consul</span>, and
+    <span class="inline">Vault</span> solve. We adopt their answer: <strong>server-side forwarding</strong>.
+  </div>
+
+  <h2>Two ways to solve it</h2>
+  <div class="grid2">
+    <div class="card">
+      <h3>A · Readiness gating <span class="tag bad">rejected</span></h3>
+      <p class="muted" style="margin-top:0">Kubernetes-native. Only the leader pod reports <span class="inline">Ready</span>, so the Service routes solely to it.</p>
+      <ul class="muted">
+        <li>No application code needed.</li>
+        <li><strong style="color:var(--bad)">During an election, the Service has 0 Ready endpoints → clients get hard 503s for ~5–10 s.</strong></li>
+        <li>Followers can't serve anything — they're not in the Service at all.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3>B · Server-side forwarding <span class="tag good">chosen</span></h3>
+      <p class="muted" style="margin-top:0">All 3 pods stay Ready. A non-leader that receives a write proxies it to the leader internally.</p>
+      <ul class="muted">
+        <li>OpenRaft already returns the leader's address via <span class="inline">ForwardToLeader</span>.</li>
+        <li><strong style="color:var(--good)">No unavailability window</strong> — an in-flight write just re-resolves to the new leader in ~50–100 ms.</li>
+        <li>Followers can serve relaxed-consistency reads for free.</li>
+        <li>Cost: one extra intra-AZ hop on writes that hit a follower (~0.5–1 ms — negligible).</li>
+      </ul>
+    </div>
+  </div>
+
+  <h2>How forwarding works — step through it</h2>
+  <p class="muted">Press <span class="kbd">Play</span> to watch a write request travel through the cluster. The leader is highlighted in <span style="color:var(--leader)">amber</span>.</p>
+
+  <div class="stage">
+    <svg id="diagram" viewBox="0 0 760 360" width="100%" role="img" aria-label="Cluster routing diagram">
+      <!-- edges drawn dynamically -->
+      <g id="edges"></g>
+
+      <!-- client -->
+      <g id="client">
+        <rect x="20" y="150" width="120" height="60" rx="12" fill="#16203200" stroke="#243049"/>
+        <rect x="20" y="150" width="120" height="60" rx="12" fill="#131a26" stroke="#243049"/>
+        <text x="80" y="176" text-anchor="middle" fill="#e6edf6" font-size="14" font-family="var(--sans)">Client</text>
+        <text x="80" y="194" text-anchor="middle" fill="#93a4bd" font-size="11" font-family="var(--mono)">POST /tx</text>
+      </g>
+
+      <!-- service / ingress -->
+      <g id="svc">
+        <rect x="200" y="150" width="120" height="60" rx="12" fill="#131a26" stroke="#243049"/>
+        <text x="260" y="174" text-anchor="middle" fill="#e6edf6" font-size="13" font-family="var(--sans)">Service</text>
+        <text x="260" y="192" text-anchor="middle" fill="#93a4bd" font-size="10.5" font-family="var(--mono)">round-robin</text>
+      </g>
+
+      <!-- pods -->
+      <g id="pod0">
+        <rect x="560" y="30" width="170" height="62" rx="12" fill="#131a26" stroke="#243049"/>
+        <text x="575" y="56" fill="#e6edf6" font-size="13" font-family="var(--mono)">sequencer-0</text>
+        <text x="575" y="76" fill="#93a4bd" font-size="11" font-family="var(--mono)" class="role">follower</text>
+      </g>
+      <g id="pod1">
+        <rect x="560" y="149" width="170" height="62" rx="12" fill="#131a26" stroke="#243049"/>
+        <text x="575" y="175" fill="#e6edf6" font-size="13" font-family="var(--mono)">sequencer-1</text>
+        <text x="575" y="195" fill="#93a4bd" font-size="11" font-family="var(--mono)" class="role">follower</text>
+      </g>
+      <g id="pod2">
+        <rect x="560" y="268" width="170" height="62" rx="12" fill="#131a26" stroke="#243049"/>
+        <text x="575" y="294" fill="#e6edf6" font-size="13" font-family="var(--mono)">sequencer-2</text>
+        <text x="575" y="314" fill="#93a4bd" font-size="11" font-family="var(--mono)" class="role">follower</text>
+      </g>
+
+      <!-- moving packet -->
+      <circle id="packet" cx="80" cy="180" r="8" fill="#4da3ff" opacity="0"/>
+    </svg>
+
+    <div class="controls">
+      <button class="btn" id="play">▶ Play</button>
+      <button class="btn secondary" id="elect">⚡ Trigger election</button>
+      <button class="btn secondary" id="reset">↻ Reset</button>
+    </div>
+    <div class="legend">
+      <span><span class="dot" style="background:var(--leader)"></span>leader</span>
+      <span><span class="dot" style="background:var(--follower)"></span>follower</span>
+      <span><span class="dot" style="background:var(--accent)"></span>request in flight</span>
+    </div>
+    <div class="narrator" id="narrator">Ready. The Service round-robins across all three pods — any of them can receive the request.</div>
+  </div>
+
+  <h2>The write path, precisely</h2>
+  <pre>client ──▶ Service (round-robin) ──▶ sequencer-1 (follower)
+                                          │
+                       OpenRaft: Err(ForwardToLeader { leader_id: 2,
+                                          leader_node: "sequencer-2…:8080" })
+                                          │
+                                          ▼  internal POST, same body
+                                     sequencer-2 (LEADER)
+                                          │  append → replicate → commit
+                                          ▼
+                                     response ──▶ follower ──▶ client</pre>
+
+  <p>
+    In code this is a thin wrapper around each write handler: catch
+    <span class="inline">RaftError::APIError(ForwardToLeader{..})</span>, read the leader's
+    <span class="inline">BasicNode.addr</span> (which we already populate with the pod's stable DNS name —
+    e.g. <span class="inline">sequencer-2.sequencer-raft.sequencer.svc.cluster.local:8080</span>),
+    re-issue the request with the same body via the <span class="inline">reqwest</span> client already in the
+    workspace, and stream the response back. ~50 lines of Rust.
+  </p>
+
+  <h2>What happens during an election</h2>
+  <p>
+    Suppose the leader crashes mid-write. The follower's forward fails (connection refused / not-leader),
+    it asks Raft again, gets the <em>new</em> leader's address as soon as the election settles
+    (typically &lt; 1 s with intra-AZ peers), and retries. The client sees a single slightly-slower
+    response — never a 503. Click <strong>⚡ Trigger election</strong> above to watch the leader move and
+    a request re-resolve to the new one.
+  </p>
+
+  <h2>Why the latency cost is a non-issue</h2>
+  <p>
+    Writes already pay for Raft's core guarantee: the leader must replicate each entry to a quorum
+    of peers and wait for their acknowledgements before committing. That replication round-trip
+    <em>dominates</em> write latency. One extra follower→leader hop, when all pods sit in the same
+    availability zone, adds well under a millisecond — a rounding error next to the consensus round-trip
+    that has to happen regardless.
+  </p>
+
+  <h2>What this simplifies on the Kubernetes side</h2>
+  <table>
+    <tr><th>Layer</th><th>Readiness gating (A)</th><th>Server forwarding (B) — chosen</th></tr>
+    <tr><td>Service</td><td>leader-only readiness, 1 live endpoint</td><td>plain ClusterIP, all 3 endpoints Ready</td></tr>
+    <tr><td><span class="inline">/readyz</span></td><td>200 only on leader</td><td>200 once Raft is initialized (any role)</td></tr>
+    <tr><td>Ingress</td><td>relies on the Service to pin the leader</td><td>round-robins; pods forward internally</td></tr>
+    <tr><td>During election</td><td><span style="color:var(--bad)">~5–10 s of 503s</span></td><td><span style="color:var(--good)">invisible re-resolve</span></td></tr>
+  </table>
+
+  <footer>
+    DEX sequencer architecture note · openraft 0.9 · pattern after etcd / consul / Vault<br/>
+    Generated for the inc4 true-trading platform.
+  </footer>
+</div>
+
+<script>
+(function(){
+  var ns = "http://www.w3.org/2000/svg";
+  var leader = 2;             // start: sequencer-2 is leader
+  var packet = document.getElementById("packet");
+  var narr = document.getElementById("narrator");
+  var edges = document.getElementById("edges");
+  var playBtn = document.getElementById("play");
+  var pods = { 0: anchor("pod0"), 1: anchor("pod1"), 2: anchor("pod2") };
+  var svcA = {x:200+120, y:150+30};   // right edge of service
+  var cliA = {x:140, y:180};          // right edge of client
+  var animating = false;
+
+  function anchor(id){
+    var g = document.getElementById(id);
+    var r = g.querySelector("rect");
+    return { g:g, x: +r.getAttribute("x"), y: +r.getAttribute("y")+31, w:+r.getAttribute("width") };
+  }
+  function setNarr(html){ narr.innerHTML = html; }
+
+  function paintRoles(){
+    [0,1,2].forEach(function(i){
+      var role = pods[i].g.querySelector(".role");
+      var rect = pods[i].g.querySelector("rect");
+      if(i === leader){
+        role.textContent = "LEADER";
+        role.setAttribute("fill", "#ffb347");
+        rect.setAttribute("stroke", "#ffb347");
+        rect.setAttribute("stroke-width","2");
+      } else {
+        role.textContent = "follower";
+        role.setAttribute("fill", "#5fd0a0");
+        rect.setAttribute("stroke", "#243049");
+        rect.setAttribute("stroke-width","1");
+      }
+    });
+  }
+
+  function clearEdges(){ while(edges.firstChild) edges.removeChild(edges.firstChild); }
+  function drawEdge(x1,y1,x2,y2,color,dash){
+    var l = document.createElementNS(ns,"line");
+    l.setAttribute("x1",x1); l.setAttribute("y1",y1);
+    l.setAttribute("x2",x2); l.setAttribute("y2",y2);
+    l.setAttribute("stroke", color||"#243049");
+    l.setAttribute("stroke-width","2");
+    if(dash) l.setAttribute("stroke-dasharray","5 5");
+    edges.appendChild(l);
+    return l;
+  }
+
+  function movePacket(from, to, color, ms){
+    return new Promise(function(res){
+      var start=null;
+      packet.setAttribute("fill", color||"#4da3ff");
+      packet.setAttribute("opacity","1");
+      function frame(t){
+        if(!start) start=t;
+        var k = Math.min(1, (t-start)/ms);
+        var e = k<.5 ? 2*k*k : -1+(4-2*k)*k; // easeInOut
+        packet.setAttribute("cx", from.x + (to.x-from.x)*e);
+        packet.setAttribute("cy", from.y + (to.y-from.y)*e);
+        if(k<1) requestAnimationFrame(frame); else res();
+      }
+      requestAnimationFrame(frame);
+    });
+  }
+
+  function podLeftAnchor(i){ return { x: pods[i].x, y: pods[i].y }; }
+
+  async function play(forwardFrom){
+    if(animating) return; animating=true;
+    clearEdges();
+    // pick the pod the Service routes to: a follower if forwardFrom given, else random
+    var entry = (forwardFrom!=null) ? forwardFrom
+              : [0,1,2][Math.floor(Math.random()*3)];
+
+    // client -> service
+    drawEdge(cliA.x, cliA.y, svcA.x-120, svcA.y, "#4da3ff");
+    setNarr('<span class="step-num">1.</span> Client sends <span style="color:#cfe1ff">POST /tx</span> to the Service.');
+    await movePacket(cliA, {x:svcA.x-120,y:svcA.y}, "#4da3ff", 600);
+
+    // service -> entry pod
+    var ep = podLeftAnchor(entry);
+    drawEdge(svcA.x, svcA.y, ep.x, ep.y, "#4da3ff");
+    setNarr('<span class="step-num">2.</span> Service round-robins to <span class="mono">sequencer-'+entry+'</span>.');
+    await movePacket({x:svcA.x,y:svcA.y}, ep, "#4da3ff", 700);
+
+    if(entry === leader){
+      setNarr('<span class="step-num">3.</span> Lucky — <span class="mono">sequencer-'+entry+'</span> <em>is</em> the leader. It appends, replicates to a quorum, commits, and responds. ✅');
+      flash(entry, "#5fd0a0");
+    } else {
+      // forward to leader
+      setNarr('<span class="step-num">3.</span> <span class="mono">sequencer-'+entry+'</span> is a follower. OpenRaft returns <span class="mono" style="color:#ffb347">ForwardToLeader(sequencer-'+leader+')</span>.');
+      flash(entry, "#ffb347");
+      await wait(650);
+      var lp = podLeftAnchor(leader);
+      // draw forward edge between the two pods (curved-ish via mid)
+      drawEdge(pods[entry].x+0, pods[entry].y, pods[leader].x, pods[leader].y, "#ffb347", true);
+      setNarr('<span class="step-num">4.</span> Follower proxies the same request internally to the leader <span class="mono">sequencer-'+leader+'</span>.');
+      await movePacket(ep, lp, "#ffb347", 700);
+      setNarr('<span class="step-num">5.</span> Leader appends → replicates to quorum → commits → responds. The follower streams the response back to the client. ✅');
+      flash(leader, "#5fd0a0");
+    }
+    await wait(900);
+    packet.setAttribute("opacity","0");
+    animating=false;
+  }
+
+  function flash(i, color){
+    var rect = pods[i].g.querySelector("rect");
+    var orig = rect.getAttribute("stroke");
+    rect.setAttribute("stroke", color);
+    rect.setAttribute("stroke-width","3");
+    setTimeout(function(){
+      rect.setAttribute("stroke", i===leader ? "#ffb347" : "#243049");
+      rect.setAttribute("stroke-width", i===leader ? "2":"1");
+    }, 800);
+  }
+  function wait(ms){ return new Promise(function(r){ setTimeout(r,ms); }); }
+
+  async function election(){
+    if(animating) return; animating=true;
+    clearEdges();
+    var old = leader;
+    setNarr('<span class="step-num">⚡</span> Leader <span class="mono">sequencer-'+old+'</span> crashes. Followers detect the missing heartbeat…');
+    var rect = pods[old].g.querySelector("rect");
+    rect.setAttribute("stroke", "#ff6b6b"); rect.setAttribute("stroke-width","3");
+    pods[old].g.querySelector(".role").textContent = "DOWN";
+    pods[old].g.querySelector(".role").setAttribute("fill","#ff6b6b");
+    await wait(1100);
+    // new leader = next pod that's alive
+    leader = (old + 1) % 3;
+    setNarr('<span class="step-num">⚡</span> Election completes in &lt; 1 s — <span class="mono" style="color:#ffb347">sequencer-'+leader+'</span> is the new leader. A retried write now resolves to it; the client never saw a 503.');
+    paintRoles();
+    // revive the old one as a follower visually
+    pods[old].g.querySelector(".role").textContent = "follower (recovered)";
+    pods[old].g.querySelector(".role").setAttribute("fill","#5fd0a0");
+    pods[old].g.querySelector("rect").setAttribute("stroke","#243049");
+    pods[old].g.querySelector("rect").setAttribute("stroke-width","1");
+    animating=false;
+  }
+
+  document.getElementById("play").onclick   = function(){ play(); };
+  document.getElementById("elect").onclick  = election;
+  document.getElementById("reset").onclick  = function(){
+    if(animating) return;
+    leader = 2; clearEdges(); packet.setAttribute("opacity","0");
+    [0,1,2].forEach(function(i){ pods[i].g.querySelector(".role").textContent = i===leader?"LEADER":"follower"; });
+    paintRoles();
+    setNarr("Reset. The Service round-robins across all three pods — any of them can receive the request.");
+  };
+
+  paintRoles();
+})();
+</script>
+</body>
+</html>
